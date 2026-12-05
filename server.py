@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-QTABLE_PATH = BASE_DIR / "firmware" / "q_table.h"
+QTABLE_PATH = BASE_DIR / "firmware" / "esp32_qlearning" / "q_table.h"
 ROOT_DIR = BASE_DIR.parent
 DIAGRAMS_DIR = ROOT_DIR / "diagrams"
 GAMBAR_DIR = ROOT_DIR / "Proposal_TA_LaTeX" / "gambar"
@@ -67,7 +67,7 @@ _QTABLE_CACHE = None
 
 
 def load_trained_qtable():
-    """Muat tabel Q 1200x4 terlatih dari firmware/q_table.h bila tersedia."""
+    """Muat tabel Q 1200x4 terlatih dari firmware/esp32_qlearning/q_table.h bila tersedia."""
     global _QTABLE_CACHE
     if _QTABLE_CACHE is not None:
         return _QTABLE_CACHE or None
@@ -448,7 +448,7 @@ class Store:
             self.conn.commit()
         return {"inserted": len(rows), "days": 70, "sessions_per_day": 3, "groups": list(GROUPS)}
 
-    # ---- q-table (ringkasan dari firmware/q_table.h terlatih, fallback estimasi reward)
+    # ---- q-table (ringkasan dari firmware/esp32_qlearning/q_table.h terlatih, fallback estimasi reward)
     def qtable(self):
         cfg = self.get_config()
         limit = cfg["theta_max_jenuh"]
@@ -460,14 +460,14 @@ class Store:
         if visits:
             top = visits
             source = (
-                "10 state RL paling sering dikunjungi (nilai Q terlatih dari firmware/q_table.h)"
+                "10 state RL paling sering dikunjungi (nilai Q terlatih dari firmware/esp32_qlearning/q_table.h)"
                 if trained else
                 "10 state RL paling sering dikunjungi (estimasi reward 1 langkah)"
             )
         else:
             top = [(state_index(60 + (5 * i) % 20, 28, 70, 1 + i % 10), 0) for i in range(10)]
             source = (
-                "10 state contoh (belum ada data; nilai Q terlatih dari firmware/q_table.h)"
+                "10 state contoh (belum ada data; nilai Q terlatih dari firmware/esp32_qlearning/q_table.h)"
                 if trained else
                 "10 state contoh (belum ada data)"
             )
@@ -516,6 +516,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        # Browser wajib memeriksa versi terbaru (app.js lama di cache membuat perbaikan tidak terlihat)
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
