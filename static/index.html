@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dashboard Irigasi Smart Greenhouse – Q-Learning</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">🍈</span>
+    <div><h1>Irigasi Smart Greenhouse</h1><small>Optimasi jadwal dengan Q-Learning · Melon</small></div>
+  </div>
+  <nav id="nav">
+    <a href="#/dashboard" data-route="dashboard">Dashboard</a>
+    <a href="#/konfigurasi" data-route="konfigurasi">Jadwal &amp; Konfigurasi</a>
+    <a href="#/target" data-route="target">Kurva Target &amp; Tabel Q</a>
+    <a href="#/riwayat" data-route="riwayat">Riwayat &amp; Evaluasi</a>
+  </nav>
+  <div class="status">
+    <span id="badge" class="badge off">ESP32 offline</span>
+    <small id="weekinfo"></small>
+  </div>
+</header>
+
+<main>
+  <section id="page-dashboard" class="page">
+    <div class="cards">
+      <div class="card"><span class="lbl">Kelembapan media θ</span><b id="m-theta">–</b><small id="m-theta-sub"></small></div>
+      <div class="card"><span class="lbl">Suhu udara</span><b id="m-temp">–</b><small>DHT22</small></div>
+      <div class="card"><span class="lbl">Kelembapan udara (RH)</span><b id="m-rh">–</b><small>DHT22</small></div>
+      <div class="card"><span class="lbl">Status batas jenuh media</span><b id="m-sat">–</b><small id="m-act">Aksi terakhir: –</small></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Kurva θ aktual: RL vs Konvensional</h2>
+        <div class="legend">
+          <i style="--c:#1f8a4c"></i>RL <i style="--c:#e07b00"></i>KONV <i style="--c:#2b6cb0;--d:1"></i>Target ideal <i style="--c:#d62839;--d:1"></i>Batas jenuh media 80%
+        </div></div>
+      <canvas id="chart" height="340"></canvas>
+      <div class="muted" id="chart-empty" hidden>Belum ada data. Buka "Jadwal &amp; Konfigurasi" lalu klik <b>Isi data demo</b>, atau jalankan <code>esp32_simulator.py</code>.</div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Log keputusan agen (RL)</h2></div>
+      <div class="table-wrap"><table id="log-table"><thead><tr>
+        <th>Waktu</th><th>State</th><th>Aksi A<sub>t</sub> (menit)</th><th>Air (L)</th><th>θ<sub>t+1</sub></th><th>Reward</th><th>Fase</th></tr></thead><tbody></tbody></table></div>
+    </div>
+  </section>
+
+  <section id="page-konfigurasi" class="page" hidden>
+    <div class="panel narrow">
+      <h2>Jadwal &amp; Konfigurasi</h2>
+      <form id="cfg-form">
+        <label>Tanggal tanam (HST 1)<input type="date" id="c-start" required></label>
+        <div class="row3">
+          <label>Evaluasi 1<input type="time" id="c-t1" required></label>
+          <label>Evaluasi 2<input type="time" id="c-t2" required></label>
+          <label>Evaluasi 3<input type="time" id="c-t3" required></label>
+        </div>
+        <label>Batas jenuh media (%)<input type="number" id="c-max" min="50" max="100" step="1" required></label>
+        <label>Deadband (poin θ)<input type="number" id="c-dead" min="0" max="10" step="0.5" required></label>
+        <div class="actions">
+          <button type="submit" class="btn primary">Simpan konfigurasi</button>
+          <button type="button" id="btn-seed" class="btn">Isi data demo (70 hari × 3 sesi)</button>
+        </div>
+        <p id="cfg-msg" class="muted"></p>
+      </form>
+      <p class="muted" id="cfg-week"></p>
+    </div>
+  </section>
+
+  <section id="page-target" class="page" hidden>
+    <div class="panel">
+      <div class="panel-head"><h2>Tabel target mingguan θ</h2></div>
+      <div class="table-wrap"><table id="tg-table"><thead><tr><th>Minggu</th><th>Fase</th><th>θ min</th><th>θ maks</th><th>θ opt</th></tr></thead><tbody></tbody></table></div>
+      <canvas id="tg-chart" height="220"></canvas>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Tabel Q (<span id="q-shape">1200×4</span>) – 10 state teratas</h2></div>
+      <p class="muted" id="q-source"></p>
+      <div class="table-wrap"><table id="q-table"><thead><tr><th>State</th><th>Bin θ</th><th>Minggu</th><th>Kunjungan</th><th>0 mnt</th><th>2 mnt</th><th>5 mnt</th><th>8 mnt</th><th>Terbaik</th></tr></thead><tbody></tbody></table></div>
+    </div>
+  </section>
+
+  <section id="page-riwayat" class="page" hidden>
+    <div class="cards">
+      <div class="card"><span class="lbl">RMSE terhadap θ opt (RL)</span><b id="e-rmse-rl">–</b><small id="e-rmse-kv"></small></div>
+      <div class="card"><span class="lbl">Pelanggaran &gt; batas jenuh (RL)</span><b id="e-viol-rl">–</b><small id="e-viol-kv"></small></div>
+      <div class="card"><span class="lbl">Penghematan air RL vs KONV</span><b id="e-save">–</b><small id="e-water"></small></div>
+      <div class="card"><span class="lbl">Aksi RL (0/2/5/8 menit)</span><b id="e-act">–</b><small>jumlah keputusan</small></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Riwayat</h2>
+        <div class="filters">
+          <select id="f-group"><option value="">Semua grup</option><option>RL</option><option>KONV</option></select>
+          <select id="f-week"><option value="">Semua minggu</option></select>
+          <button id="btn-csv" class="btn">Ekspor CSV</button>
+        </div></div>
+      <p class="muted" id="h-count"></p>
+      <div class="table-wrap tall"><table id="h-table"><thead><tr><th>Waktu</th><th>Grup</th><th>Minggu</th><th>Sesi</th><th>θ</th><th>Suhu</th><th>RH</th><th>θ<sub>t+1</sub></th><th>Aksi (mnt)</th><th>Air (L)</th><th>Reward</th><th>Safety</th></tr></thead><tbody></tbody></table></div>
+    </div>
+  </section>
+</main>
+<div id="toast" class="toast" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
