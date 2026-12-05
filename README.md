@@ -12,6 +12,7 @@ Hanya memakai pustaka standar Python 3 (`http.server`, `sqlite3`, `json`), tanpa
 | `static/` | Antarmuka dasbor (HTML, CSS, JavaScript) |
 | `esp32_simulator.py` | Simulator ESP32 untuk mengirim telemetri uji |
 | `test_web_push.py` | Pengujian *black-box* komunikasi *web push* |
+| `test_kurva.py` | Validasi data kurva dasbor |
 | `firmware/esp32_qlearning.ino` | Firmware ESP32 (sensor, *Q-Learning*, *safety interlock*, HTTP POST) |
 | `firmware/q_table.h` | Tabel Q hasil pelatihan luring |
 
@@ -26,13 +27,17 @@ Buka <http://127.0.0.1:8000/>. Basis data `iot.db` dibuat otomatis saat server p
 Mengirim data uji dari simulator:
 
 ```bash
-python esp32_simulator.py --week 3 --group RL
+python esp32_simulator.py                          # hari ini, kelompok RL dan KONV
+python esp32_simulator.py --group RL --date 2026-10-02
 ```
+
+Minggu tanam dihitung dari tanggal tanam di halaman Konfigurasi, dan kelembapan awal melanjutkan data terakhir kelompok itu, sehingga kurva di dasbor bersambung. `--week` dan `--theta0` tetap bisa diisi manual. Kiriman ulang untuk sesi yang sama (kelompok + waktu sama) menimpa baris lama, bukan menambah baris baru.
 
 Menjalankan pengujian:
 
 ```bash
-python test_web_push.py
+python test_web_push.py   # pengujian black-box web push (8 skenario)
+python test_kurva.py      # validasi data kurva: tanpa duplikat, minggu & θ bersambung, bin θ
 ```
 
 ## Firmware ESP32

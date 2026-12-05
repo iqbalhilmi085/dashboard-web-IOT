@@ -133,6 +133,67 @@ class TestWebPush(unittest.TestCase):
         self.assertEqual(st_h, 200)
         self.assertIn("Irigasi Smart Greenhouse", body_h)
 
+        st_head, body_head = http_req(f"{self.base}/", method="HEAD")
+        self.assertEqual(st_head, 200)
+        self.assertEqual(body_head, "")
+
+    def test_09_qtable_bins_and_trained_source(self):
+        st_q, body_q = http_req(f"{self.base}/api/qtable")
+        self.assertEqual(st_q, 200)
+        dq = json.loads(body_q)
+        self.assertTrue(dq["trained"])
+        for row in dq["top_states"]:
+            _, _, expected_range = srv.theta_bin_range(row["theta_bin"])
+            self.assertEqual(row["theta_range"], expected_range)
+            self.assertIn("temp_range", row)
+            self.assertIn("rh_range", row)
+
+    def test_10_custom_eval_times_sync_and_validation(self):
+        # Tolak jadwal duplikat / tidak urut
+        st_bad, _ = http_req(f"{self.base}/api/config", method="PUT",
+                             payload={"eval_times": ["16:30", "07:00", "07:00"]})
+        self.assertEqual(st_bad, 400)
+
+        # Simpan jadwal kustom dan pastikan telemetry + seed menerima jadwal tersebut
+        custom = ["06:30", "12:30", "17:00"]
+        st_ok, _ = http_req(f"{self.base}/api/config", method="PUT", payload={"eval_times": custom})
+        self.assertEqual(st_ok, 200)
+        payload = {
+            "device_id": "ESP32-RL-01", "group": "RL", "ts": "2026-03-05T06:30:00",
+            "week": 9, "session": "06:30", "theta": 55.0, "temp": 27.0, "rh": 65.0,
+            "theta_next": 57.5, "action_min": 2, "reward": 9.1, "safety": False,
+            "q_state_index": srv.state_index(55.0, 27.0, 65.0, 9), "water_l": 0.3334,
+        }
+        st_tel, _ = http_req(f"{self.base}/api/telemetry", method="POST", payload=payload)
+        self.assertEqual(st_tel, 201)
+
+        st_seed, _ = http_req(f"{self.base}/api/seed", method="POST", payload={})
+        self.assertEqual(st_seed, 201)
+        _, body_hist = http_req(f"{self.base}/api/history?group=RL&limit=3")
+        self.assertEqual([x["session"] for x in json.loads(body_hist)["items"]], custom)
+
+        # Kembalikan jadwal baku
+        http_req(f"{self.base}/api/config", method="PUT", payload={"eval_times": list(srv.SESSIONS)})
+
+    def test_11_summary_normalized_per_session_and_upsert(self):
+        with self.httpd.store.lock:
+            self.httpd.store.conn.execute("DELETE FROM telemetry")
+            self.httpd.store.conn.commit()
+        # RL 2 hari (6 sesi), KONV 1 hari (3 sesi) -> tetap hemat per sesi, bukan negatif
+        sim.simulate_day(f"{self.base}/api/telemetry", "RL", 3, date(2026, 2, 1), 62.0, rnd=sim.random.Random(1))
+        sim.simulate_day(f"{self.base}/api/telemetry", "RL", 3, date(2026, 2, 2), 62.0, rnd=sim.random.Random(2))
+        sim.simulate_day(f"{self.base}/api/telemetry", "KONV", 3, date(2026, 2, 1), 62.0, rnd=sim.random.Random(1))
+        _, body_s = http_req(f"{self.base}/api/summary")
+        ds = json.loads(body_s)
+        self.assertEqual(ds["RL"]["n"], 6)
+        self.assertEqual(ds["KONV"]["n"], 3)
+        self.assertGreater(ds["water_saving_pct"], 0)
+
+        # Kirim ulang sesi yang sama -> menimpa (jumlah baris tetap 6)
+        sim.simulate_day(f"{self.base}/api/telemetry", "RL", 3, date(2026, 2, 1), 62.0, rnd=sim.random.Random(1))
+        _, body_s2 = http_req(f"{self.base}/api/summary")
+        self.assertEqual(json.loads(body_s2)["RL"]["n"], 6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -22,6 +22,7 @@ h2{font-size:17px;margin:0 0 8px}.panel-head h2{margin:0}
 .legend i{display:inline-block;width:18px;height:0;border-top:3px solid var(--c);margin-right:4px;vertical-align:middle}
 .legend i[style*="--d"]{border-top-style:dashed}
 canvas{width:100%;display:block}
+#chart{height:340px}#tg-chart{height:220px}
 .table-wrap{overflow:auto}.table-wrap.tall{max-height:480px}
 table{width:100%;border-collapse:collapse;font-size:14px}
 th,td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}

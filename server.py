@@ -9,6 +9,7 @@ import json
 import math
 import mimetypes
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -19,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+QTABLE_PATH = BASE_DIR / "firmware" / "q_table.h"
 ROOT_DIR = BASE_DIR.parent
 DIAGRAMS_DIR = ROOT_DIR / "diagrams"
 GAMBAR_DIR = ROOT_DIR / "Proposal_TA_LaTeX" / "gambar"
@@ -42,6 +44,71 @@ TARGET_ROWS = [
 PHASES = {1: "Vegetatif awal", 2: "Vegetatif awal", 3: "Vegetatif aktif", 4: "Vegetatif aktif",
           5: "Pembungaan", 6: "Pembesaran buah", 7: "Pembesaran buah", 8: "Pembesaran buah",
           9: "Pematangan", 10: "Menjelang panen"}
+
+# Model neraca air sederhana (dipakai bersama oleh data demo dan esp32_simulator.py)
+ET_WEEK = [0.6, 0.6, 0.8, 0.8, 0.9, 1.0, 1.0, 1.0, 0.7, 0.5]   # faktor ET per minggu
+LOSS_FRAC = [0.35, 0.35, 0.30]   # porsi kehilangan air 07->12, 12->16:30, 16:30->07
+BASE_TEMP = [26.0, 33.0, 30.0]   # suhu dasar tiap sesi (°C)
+
+
+def water_loss(sess_idx, week, temp, et_scale=1.0):
+    """Penurunan theta (%) dari satu sesi evaluasi ke sesi berikutnya."""
+    return LOSS_FRAC[sess_idx] * 9 * ET_WEEK[week - 1] * et_scale * (1 + (temp - 28) / 40)
+
+
+def irrigation_gain(theta):
+    """Kenaikan theta (%) per menit penyiraman; makin basah media, makin kecil."""
+    return 1.6 * max(0.25, (95 - theta) / 35)
+
+
+TEMP_BIN_LABELS = ("<24°C", "24–28°C", "28–31°C", ">31°C")
+RH_BIN_LABELS = ("<55%", "55–75%", ">75%")
+_QTABLE_CACHE = None
+
+
+def load_trained_qtable():
+    """Muat tabel Q 1200x4 terlatih dari firmware/q_table.h bila tersedia."""
+    global _QTABLE_CACHE
+    if _QTABLE_CACHE is not None:
+        return _QTABLE_CACHE or None
+    if not QTABLE_PATH.is_file():
+        _QTABLE_CACHE = False
+        return None
+    table = {}
+    txt = QTABLE_PATH.read_text(encoding="utf-8", errors="ignore")
+    for m in re.finditer(r"\{([^{}]+)\},?\s*//\s*state\s+(\d+)", txt):
+        vals = [round(float(x.strip().rstrip("fF")), 4) for x in m.group(1).split(",")]
+        if len(vals) == len(ACTIONS):
+            table[int(m.group(2))] = vals
+    _QTABLE_CACHE = table if len(table) == N_STATES else False
+    return _QTABLE_CACHE or None
+
+
+def theta_bin_range(b):
+    """Rentang kelembapan untuk indeks bin theta (sama dengan state_index & firmware)."""
+    if b == 0:
+        return None, 40, "<40%"
+    if b == 9:
+        return 80, None, ">80%"
+    lo = 40 + 5 * (b - 1)
+    hi = lo + 5
+    return lo, hi, ("%d–%d%%" % (lo, hi))
+
+
+def theta_bin_center(b):
+    lo, hi, _ = theta_bin_range(b)
+    if lo is None:
+        return 35.0
+    if hi is None:
+        return 85.0
+    return (lo + hi) / 2
+
+
+def normalize_ts(ts):
+    """ISO-8601 -> bentuk baku 'YYYY-MM-DDTHH:MM:SS' agar satu sesi tidak tersimpan ganda."""
+    dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    return dt.isoformat(timespec="seconds")
+
 
 DEFAULT_CONFIG = {
     "start_date": "2026-01-05",
@@ -133,6 +200,11 @@ class Store:
         self.lock = threading.Lock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            # Satu kelompok hanya boleh punya satu baris per waktu evaluasi.
+            # Baris ganda dari basis data lama dibuang (yang terbaru dipertahankan).
+            self.conn.execute(
+                "DELETE FROM telemetry WHERE id NOT IN (SELECT MAX(id) FROM telemetry GROUP BY grp, ts)")
+            self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_tel_grp_ts ON telemetry(grp, ts)")
             self.conn.commit()
 
     # ---- config
@@ -158,12 +230,18 @@ class Store:
             et = data["eval_times"]
             if not isinstance(et, list) or len(et) != 3:
                 raise ApiError(400, "eval_times harus daftar 3 jam 'HH:MM'")
+            parsed = []
             for t in et:
                 try:
-                    datetime.strptime(str(t), "%H:%M")
+                    dt = datetime.strptime(str(t), "%H:%M")
                 except ValueError:
                     raise ApiError(400, "eval_times harus format HH:MM")
-            new["eval_times"] = [str(t) for t in et]
+                parsed.append(dt.strftime("%H:%M"))
+            if len(set(parsed)) != 3:
+                raise ApiError(400, "eval_times tidak boleh memiliki jam duplikat")
+            if parsed != sorted(parsed):
+                raise ApiError(400, "eval_times harus berurutan dari pagi ke sore")
+            new["eval_times"] = parsed
         if "theta_max_jenuh" in data:
             v = data["theta_max_jenuh"]
             if not is_num(v) or not 50 <= v <= 100:
@@ -198,13 +276,14 @@ class Store:
         if d["group"] not in GROUPS:
             raise ApiError(400, "group harus 'RL' atau 'KONV'")
         try:
-            datetime.fromisoformat(str(d["ts"]).replace("Z", "+00:00"))
+            d["ts"] = normalize_ts(d["ts"])
         except ValueError:
             raise ApiError(400, "ts harus ISO-8601")
         if isinstance(d["week"], bool) or not isinstance(d["week"], int) or not 1 <= d["week"] <= 10:
             raise ApiError(400, "week harus bilangan bulat 1-10")
-        if d["session"] not in SESSIONS:
-            raise ApiError(400, "session harus salah satu dari 07:00, 12:00, 16:30")
+        allowed_sessions = tuple(self.get_config()["eval_times"])
+        if d["session"] not in allowed_sessions:
+            raise ApiError(400, "session harus salah satu dari " + ", ".join(allowed_sessions))
         for k in ("theta", "theta_next"):
             if not is_num(d[k]) or not 0 <= d[k] <= 100:
                 raise ApiError(400, k + " harus angka 0-100")
@@ -224,21 +303,28 @@ class Store:
         water = d.get("water_l", d["action_min"] * FLOW_L_PER_MIN)
         if not is_num(water) or water < 0:
             raise ApiError(400, "water_l harus angka >= 0")
-        d["water_l"] = water
+        d["water_l"] = round(float(water), 4)
         return d
 
     def insert_telemetry(self, d):
         d = self.validate_telemetry(d)
+        # Kirim ulang untuk sesi yang sama (mis. ESP32 retry) menimpa baris lama, bukan menambah.
         with self.lock:
-            cur = self.conn.execute(
+            self.conn.execute(
                 "INSERT INTO telemetry(device_id,grp,ts,week,session,theta,temp,rh,theta_next,"
                 "action_min,reward,safety,q_state_index,water_l,received_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(grp, ts) DO UPDATE SET device_id=excluded.device_id, week=excluded.week, "
+                "session=excluded.session, theta=excluded.theta, temp=excluded.temp, rh=excluded.rh, "
+                "theta_next=excluded.theta_next, action_min=excluded.action_min, reward=excluded.reward, "
+                "safety=excluded.safety, q_state_index=excluded.q_state_index, water_l=excluded.water_l, "
+                "received_at=excluded.received_at",
                 (d["device_id"], d["group"], d["ts"], d["week"], d["session"], d["theta"],
                  d["temp"], d["rh"], d["theta_next"], d["action_min"], d["reward"],
                  int(d["safety"]), d["q_state_index"], d["water_l"], time.time()))
             self.conn.commit()
-            return cur.lastrowid
+            return self.conn.execute("SELECT id FROM telemetry WHERE grp=? AND ts=?",
+                                     (d["group"], d["ts"])).fetchone()[0]
 
     def latest(self):
         out = {"RL": None, "KONV": None}
@@ -299,10 +385,15 @@ class Store:
                 "rmse": round(math.sqrt(se / n), 4) if n else None,
                 "violation_pct": round(100.0 * viol / n, 4) if n else None,
                 "total_water_l": round(water, 4),
+                "avg_water_l": round(water / n, 4) if n else None,
                 "actions": counts,
             }
-        rl, kv = res["RL"]["total_water_l"], res["KONV"]["total_water_l"]
-        res["water_saving_pct"] = round(100.0 * (kv - rl) / kv, 4) if kv > 0 else None
+        rl_avg, kv_avg = res["RL"]["avg_water_l"], res["KONV"]["avg_water_l"]
+        res["water_saving_pct"] = (
+            round(100.0 * (kv_avg - rl_avg) / kv_avg, 4)
+            if (rl_avg is not None and kv_avg is not None and kv_avg > 0)
+            else None
+        )
         return res
 
     # ---- seed
@@ -310,11 +401,9 @@ class Store:
         cfg = self.get_config()
         limit = cfg["theta_max_jenuh"]
         deadband = cfg["deadband"]
+        sessions = cfg["eval_times"]
         start = date.fromisoformat(cfg["start_date"])
         rnd = random.Random(42)
-        et_week = [0.6, 0.6, 0.8, 0.8, 0.9, 1.0, 1.0, 1.0, 0.7, 0.5]
-        loss_frac = [0.35, 0.35, 0.30]       # porsi kehilangan air 07->12, 12->16:30, 16:30->07
-        base_temp = [26.0, 33.0, 30.0]
         rows = []
         now = time.time()
         for g in GROUPS:
@@ -322,12 +411,12 @@ class Store:
             for day in range(70):
                 week = day // 7 + 1
                 tg = target_for_week(week)
-                et = et_week[week - 1] * (0.85 + 0.3 * rnd.random())
-                for i, sess in enumerate(SESSIONS):
-                    temp = base_temp[i] + rnd.uniform(-1.5, 1.5) + 0.2 * (week - 5)
+                et_scale = 0.85 + 0.3 * rnd.random()
+                for i, sess in enumerate(sessions):
+                    temp = BASE_TEMP[i] + rnd.uniform(-1.5, 1.5) + 0.2 * (week - 5)
                     rh = max(35, min(95, 85 - (temp - 24) * 2.2 + rnd.uniform(-4, 4)))
                     th = max(0.0, min(100.0, theta + rnd.gauss(0, 0.4)))
-                    gain = 1.6 * max(0.25, (95 - th) / 35)      # kenaikan theta per menit
+                    gain = irrigation_gain(th)
                     safety = False
                     if g == "RL":
                         if th >= min(limit, tg["theta_max"]):
@@ -348,9 +437,8 @@ class Store:
                     rows.append((("ESP32-RL-01" if g == "RL" else "ESP32-KONV-01") + "-DEMO", g,
                                  ts.isoformat(), week, sess, round(th, 2), round(temp, 1),
                                  round(rh, 1), round(tn, 2), a, round(r, 2), int(safety),
-                                 state_index(th, temp, rh, week), a * FLOW_L_PER_MIN, now))
-                    loss = loss_frac[i] * 9 * et * (1 + (temp - 28) / 40)
-                    theta = max(20.0, tn - loss)
+                                 state_index(th, temp, rh, week), round(a * FLOW_L_PER_MIN, 4), now))
+                    theta = max(20.0, tn - water_loss(i, week, temp, et_scale))
         with self.lock:
             self.conn.execute("DELETE FROM telemetry")
             self.conn.executemany(
@@ -360,28 +448,46 @@ class Store:
             self.conn.commit()
         return {"inserted": len(rows), "days": 70, "sessions_per_day": 3, "groups": list(GROUPS)}
 
-    # ---- q-table (ringkasan / contoh)
+    # ---- q-table (ringkasan dari firmware/q_table.h terlatih, fallback estimasi reward)
     def qtable(self):
+        cfg = self.get_config()
+        limit = cfg["theta_max_jenuh"]
+        trained = load_trained_qtable()
         with self.lock:
             visits = self.conn.execute(
                 "SELECT q_state_index, COUNT(*) c FROM telemetry WHERE grp='RL' "
                 "GROUP BY q_state_index ORDER BY c DESC, q_state_index LIMIT 10").fetchall()
         if visits:
-            top, source = visits, "ringkasan dari state yang paling sering dikunjungi (nilai Q contoh)"
+            top = visits
+            source = (
+                "10 state RL paling sering dikunjungi (nilai Q terlatih dari firmware/q_table.h)"
+                if trained else
+                "10 state RL paling sering dikunjungi (estimasi reward 1 langkah)"
+            )
         else:
-            top = [(state_index(60 + 5 * i % 40, 28, 70, 1 + i % 10), 0) for i in range(10)]
-            source = "contoh (belum ada data)"
+            top = [(state_index(60 + (5 * i) % 20, 28, 70, 1 + i % 10), 0) for i in range(10)]
+            source = (
+                "10 state contoh (belum ada data; nilai Q terlatih dari firmware/q_table.h)"
+                if trained else
+                "10 state contoh (belum ada data)"
+            )
         rows = []
         for idx, cnt in top:
             s = decode_state(idx)
-            center = s["theta_bin"] * 10 + 5
+            center = theta_bin_center(s["theta_bin"])
             tg = target_for_week(s["week"])
-            q = [round(reward_fn(min(100, center + 1.6 * 0.86 * a), tg["theta_opt"], tg["theta_min"],
-                                 tg["theta_max"], a), 3) for a in ACTIONS]
+            if trained and idx in trained:
+                q = [round(v, 3) for v in trained[idx]]
+            else:
+                q = [round(reward_fn(min(100, center + irrigation_gain(center) * a), tg["theta_opt"],
+                                     tg["theta_min"], tg["theta_max"], a, limit), 3) for a in ACTIONS]
             rows.append({"state_index": idx, "visits": cnt, **s, "theta_center": center,
+                         "theta_range": theta_bin_range(s["theta_bin"])[2],
+                         "temp_range": TEMP_BIN_LABELS[s["temp_bin"]],
+                         "rh_range": RH_BIN_LABELS[s["rh_bin"]],
                          "q": q, "best_action_min": ACTIONS[q.index(max(q))]})
         return {"shape": [N_STATES, len(ACTIONS)], "actions_min": list(ACTIONS), "alpha": 0.10,
-                "gamma": 0.90, "source": source, "top_states": rows}
+                "gamma": 0.90, "trained": bool(trained), "source": source, "top_states": rows}
 
 
 def current_week(cfg):
@@ -415,7 +521,12 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ApiError(400, "Content-Length tidak valid")
+        if n < 0:
+            raise ApiError(400, "Content-Length tidak valid")
         if n > 1_000_000:
             raise ApiError(413, "Body terlalu besar")
         raw = self.rfile.read(n) if n else b""
@@ -426,6 +537,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self._send(204, b"")
+
+    def do_HEAD(self):
+        self._dispatch("GET")
 
     def do_GET(self):
         self._dispatch("GET")
